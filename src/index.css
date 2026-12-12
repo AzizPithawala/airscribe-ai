@@ -344,8 +344,16 @@ button {
   }
 }
 
+/* Output-panel toggle: only needed when Zone B is a drawer (<768px) */
+.chrome-panel-btn {
+  display: none;
+}
+
 /* Small: <768px — Zone B is a dismissible drawer */
 @media (max-width: 767px) {
+  .chrome-panel-btn {
+    display: inline-flex;
+  }
   .zone-main {
     flex-direction: column;
     position: relative;
@@ -597,7 +605,7 @@ button {
 /* Permission overlay (§3.3: no-camera state) */
 .permission-overlay {
   position: fixed;
-  inset: 0;
+  inset: 48px 0 0 0; /* leave the chrome bar (settings, theme) reachable */
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -878,6 +886,12 @@ button {
   animation: fade-in var(--motion-enter) var(--ease-out);
 }
 
+.calibration-wizard__backdrop--capture {
+  /* keep the camera feed visible while the user traces characters */
+  background: rgba(15, 23, 42, 0.45);
+  backdrop-filter: none;
+}
+
 .calibration-wizard__content {
   position: relative;
   background: var(--color-surface-0);
@@ -1081,15 +1095,9 @@ button {
   display: flex;
   align-items: center;
   justify-content: center;
-  cursor: pointer;
   transition: border-color var(--motion-default) var(--ease-out),
               background var(--motion-default) var(--ease-out);
   min-height: 44px;
-}
-
-.calibration-wizard__draw-area:hover {
-  border-color: var(--color-brand-primary);
-  background: var(--color-brand-light);
 }
 
 .calibration-wizard__draw-area--large {
@@ -1448,3 +1456,26 @@ button {
 [data-theme="dark"] .settings-select { background: #0F172A; border-color: #334155; color: var(--ws-text); }
 [data-theme="dark"] .settings-panel__confirm { background: rgba(15,23,42,0.85); }
 [data-theme="dark"] .settings-panel__confirm-card { background: #1E293B; border-color: #334155; }
+
+/* Calibration capture steps: dock the dialog to the right so the camera feed stays visible */
+.calibration-wizard--docked {
+  align-items: stretch;
+  justify-content: flex-end;
+  pointer-events: none;
+}
+.calibration-wizard--docked .calibration-wizard__backdrop {
+  display: none;
+}
+.calibration-wizard--docked .calibration-wizard__content {
+  pointer-events: auto;
+  width: 40%;
+  max-width: none;
+  max-height: none;
+  border-radius: 0;
+  margin-top: 48px;
+  padding: var(--space-5);
+}
+@media (max-width: 767px) {
+  .calibration-wizard--docked { align-items: flex-end; }
+  .calibration-wizard--docked .calibration-wizard__content { width: 100%; max-height: 55vh; margin-top: 0; border-radius: var(--radius-xl) var(--radius-xl) 0 0; }
+}

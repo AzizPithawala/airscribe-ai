@@ -7,14 +7,14 @@
 import { memo, useCallback, useState } from 'react';
 import { useSessionStore } from '../../store/sessionStore';
 import { useSettingsStore } from '../../store/settingsStore';
+import { useModelStore } from '../../store/modelStore';
+import { dispatchCommand } from '../commands';
+import type { ThemePreference } from '../../types';
 import { ModelStatusBadge } from '../../features/recognition/components/ModelStatusBadge';
 import { SettingsPanel } from '../../features/settings/components/SettingsPanel';
 
 function ChromeBarInner() {
-  const uiState = useSessionStore((s) => s.uiState);
-  const clearWords = useSessionStore((s) => s.clearWords);
-  const exportText = useSessionStore((s) => s.exportText);
-  const showToast = useSessionStore((s) => s.showToast);
+  const isTraining = useModelStore((s) => s.isTraining);
   const toggleOutputPanel = useSessionStore((s) => s.toggleOutputPanel);
   const words = useSessionStore((s) => s.words);
   const theme = useSettingsStore((s) => s.theme);
@@ -22,24 +22,18 @@ function ChromeBarInner() {
 
   const [showSettings, setShowSettings] = useState(false);
 
-  const handleExport = useCallback(() => {
-    const text = exportText();
-    if (text) {
-      navigator.clipboard.writeText(text).catch(() => { /* ignored */ });
-      showToast('Text copied to clipboard!', 'success');
-    } else {
-      showToast('Nothing to export', 'info');
-    }
-  }, [exportText, showToast]);
+  // Buttons run the same commands as gestures and keyboard shortcuts (shared/commands.ts)
+  const handleExport = useCallback(() => dispatchCommand('confirm'), []);
+  const handleClear = useCallback(() => dispatchCommand('clear'), []);
 
-  const handleClear = useCallback(() => {
-    clearWords();
-    showToast('Canvas cleared', 'info');
-  }, [clearWords, showToast]);
-
+  // light → dark → system → light, so the "system" option stays reachable from the toolbar
   const handleThemeToggle = useCallback(() => {
-    const next = theme === 'dark' ? 'light' : 'dark';
-    setTheme(next);
+    const next: Record<ThemePreference, ThemePreference> = {
+      light: 'dark',
+      dark: 'system',
+      system: 'light',
+    };
+    setTheme(next[theme]);
   }, [theme, setTheme]);
 
   return (
@@ -74,7 +68,7 @@ function ChromeBarInner() {
       </div>
 
       {/* Training indicator (§3.3: training state) */}
-      {uiState === 'training' && (
+      {isTraining && (
         <div className="training-indicator">
           <div className="training-indicator__spinner" />
           Improving your model…
@@ -97,7 +91,7 @@ function ChromeBarInner() {
             marginRight: 'var(--space-2)',
           }}
         >
-          {words.length} words
+          {words.length} {words.length === 1 ? 'word' : 'words'}
         </span>
 
         {/* Clear button (§3.4: fallback for Clear gesture) */}
@@ -117,7 +111,7 @@ function ChromeBarInner() {
         <button
           className="btn btn--ghost btn--icon"
           onClick={handleExport}
-          title="Export text (Circle gesture)"
+          title="Copy text"
           aria-label="Export text"
           id="chrome-export-btn"
         >
@@ -131,13 +125,18 @@ function ChromeBarInner() {
         <button
           className="btn btn--ghost btn--icon"
           onClick={handleThemeToggle}
-          title="Toggle dark mode"
-          aria-label="Toggle theme"
+          title={`Theme: ${theme} (click to change)`}
+          aria-label={`Theme: ${theme}. Change theme`}
           id="chrome-theme-btn"
         >
           <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
             {theme === 'dark' ? (
               <circle cx="9" cy="9" r="5" stroke="currentColor" strokeWidth="1.5" />
+            ) : theme === 'system' ? (
+              <>
+                <circle cx="9" cy="9" r="5.5" stroke="currentColor" strokeWidth="1.5" />
+                <path d="M9 3.5V14.5A5.5 5.5 0 0 0 9 3.5Z" fill="currentColor" />
+              </>
             ) : (
               <path
                 d="M9 2C5.68629 2 3 5.13401 3 9C3 12.866 5.68629 16 9 16C12.3137 16 15 12.866 15 9C13 11 11 12 9 12C7 12 5 11 4 9C5 5 7 3 9 2Z"
@@ -166,12 +165,11 @@ function ChromeBarInner() {
 
         {/* Mobile: toggle output panel */}
         <button
-          className="btn btn--ghost btn--icon"
           onClick={toggleOutputPanel}
           title="Show text panel"
           aria-label="Toggle text panel"
           id="chrome-panel-btn"
-          style={{ display: 'none' }} // visible on mobile via media query
+          className="btn btn--ghost btn--icon chrome-panel-btn"
         >
           <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
             <path d="M3 6H15M3 10H15M3 14H10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />

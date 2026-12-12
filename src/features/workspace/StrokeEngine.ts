@@ -1,75 +1,60 @@
 /**
  * AirScribe AI — Stroke Engine
  * §4.4: Canvas Architecture (Critical Path)
- * §8.2: StrokeEngine Module — maintains circular stroke buffer, compute velocity/pressure,
- *        detect stroke start/end events, interface with gesture classifier.
+ * §8.2: StrokeEngine Module — maintains the stroke buffer, computes velocity/pressure,
+ *        detects stroke start/end events.
  *
  * "State: mutable Float32Array buffers (not React state)."
- * "Events emitted: onStrokeStart, onStrokePoint, onStrokeComplete, onGestureDetected."
- * "Dependencies: GestureClassifier (injection via interface)." — §4.2 Dependency Inversion
+ * "Events emitted: strokeStart, strokePoint, strokeComplete, strokeCancel."
+ *
+ * Gesture classification lives in gestureRules.ts + GestureStateMachine.ts; this engine only
+ * receives "pen is down at (x, y)" and "pen lifted / hand lost" signals.
+ *
+ * The buffer grows by doubling (the previous fixed ring buffer wrapped after 512 points and
+ * returned long strokes with their points in the wrong order).
  */
 
 import { v4 as uuid } from 'uuid';
-import { STROKE_BUFFER_SIZE, MIN_STROKE_POINTS, OCCLUSION_BUFFER_MS } from '../../constants';
-import type { CompletedStroke, LandmarkPoint, GestureResult } from '../../types';
+import {
+  STROKE_BUFFER_SIZE,
+  MAX_STROKE_POINTS,
+  MIN_STROKE_POINTS,
+  OCCLUSION_BUFFER_MS,
+  STROKE_END_MS,
+} from '../../constants';
+import type { CompletedStroke } from '../../types';
 
-/** §4.2: Dependency Inversion — depend on interface, not concrete implementation */
-export interface IGestureClassifier {
-  classifyGesture(landmarks: readonly LandmarkPoint[]): GestureResult;
-}
-
-export type StrokeEventType = 'strokeStart' | 'strokePoint' | 'strokeComplete' | 'gestureDetected';
+export type StrokeEventType = 'strokeStart' | 'strokePoint' | 'strokeComplete' | 'strokeCancel';
 
 export interface StrokeEvent {
   readonly type: StrokeEventType;
   readonly strokeId?: string;
   readonly point?: { x: number; y: number };
-  readonly gesture?: GestureResult;
   readonly completedStroke?: CompletedStroke;
 }
 
 type StrokeEventListener = (event: StrokeEvent) => void;
 
-/**
- * StrokeEngine — Critical Path Module
- * §4.4: "The draw loop runs on requestAnimationFrame.
- * It reads from a mutable stroke buffer (not React state).
- * React state is only updated on discrete events."
- */
 export class StrokeEngine {
-  /** §4.4: Circular buffer — "Float32Array for cache efficiency" */
-  private pointsBuffer: Float32Array;
-  private timestampsBuffer: Uint32Array;
-  private pressureBuffer: Float32Array;
-  private bufferIndex = 0;
+  /** §4.4: Interleaved [x0,y0,x1,y1,...] for cache efficiency */
+  private points = new Float32Array(STROKE_BUFFER_SIZE * 2);
+  private timestamps = new Uint32Array(STROKE_BUFFER_SIZE);
+  private pressure = new Float32Array(STROKE_BUFFER_SIZE);
+  private capacity = STROKE_BUFFER_SIZE;
   private pointCount = 0;
 
-  /** Current stroke metadata */
   private currentStrokeId: string | null = null;
   private strokeStartTime = 0;
   private isDrawing = false;
 
-  /** Previous point for velocity calculation */
   private prevX = 0;
   private prevY = 0;
   private prevTimestamp = 0;
 
-  /** Occlusion recovery timer (§5.5) */
-  private occlusionTimerId: ReturnType<typeof setTimeout> | null = null;
+  /** Timer that completes the stroke after a pen-up or occlusion (§5.5) */
+  private endTimerId: ReturnType<typeof setTimeout> | null = null;
 
-  /** Event listeners */
-  private listeners: Map<StrokeEventType, StrokeEventListener[]> = new Map();
-
-  /** Gesture classifier — injected dependency (§4.2) */
-  private gestureClassifier: IGestureClassifier;
-
-  constructor(gestureClassifier: IGestureClassifier) {
-    // §4.4: Circular buffer of last 512 points
-    this.pointsBuffer = new Float32Array(STROKE_BUFFER_SIZE * 2); // interleaved [x0,y0,x1,y1,...]
-    this.timestampsBuffer = new Uint32Array(STROKE_BUFFER_SIZE);
-    this.pressureBuffer = new Float32Array(STROKE_BUFFER_SIZE);
-    this.gestureClassifier = gestureClassifier;
-  }
+  private readonly listeners = new Map<StrokeEventType, StrokeEventListener[]>();
 
   /** Subscribe to stroke events */
   on(type: StrokeEventType, listener: StrokeEventListener): () => void {
@@ -81,162 +66,160 @@ export class StrokeEngine {
     };
   }
 
-  /** Emit event to all listeners */
   private emit(event: StrokeEvent): void {
-    const handlers = this.listeners.get(event.type) ?? [];
-    for (const handler of handlers) {
+    for (const handler of this.listeners.get(event.type) ?? []) {
       handler(event);
     }
   }
 
-  /** Process a new landmark frame — called every rAF */
-  processFrame(landmarks: readonly LandmarkPoint[], indexTip: LandmarkPoint): void {
-    // Classify gesture
-    const gesture = this.gestureClassifier.classifyGesture(landmarks);
+  /** Pen is down at normalised position (x, y). Called once per frame while drawing. */
+  addPoint(x: number, y: number): void {
+    this.clearEndTimer();
 
-    if (gesture.type !== 'none' && gesture.type !== 'draw') {
-      this.emit({ type: 'gestureDetected', gesture });
+    if (this.isDrawing && this.pointCount >= MAX_STROKE_POINTS) {
+      // Hard cap reached: close this stroke and continue in a new one
+      this.completeStroke();
     }
+    if (!this.isDrawing) this.startStroke();
 
-    if (gesture.type === 'draw') {
-      this.clearOcclusionTimer();
-      this.addPoint(indexTip.x, indexTip.y);
-    } else if (this.isDrawing) {
-      // §5.5: Occlusion mid-stroke — buffer held for 800ms
-      this.startOcclusionTimer();
-    }
-  }
+    // performance.now() is monotonic; Date.now() can jump with clock changes
+    const now = performance.now();
+    this.ensureCapacity(this.pointCount + 1);
 
-  /** Add a point to the stroke buffer */
-  private addPoint(x: number, y: number): void {
-    const now = Date.now();
+    const i = this.pointCount;
+    this.points[i * 2] = x;
+    this.points[i * 2 + 1] = y;
+    this.timestamps[i] = Math.round(now - this.strokeStartTime);
 
-    if (!this.isDrawing) {
-      this.startStroke();
-    }
-
-    // §4.4: Interleaved [x0,y0,x1,y1,...] for cache efficiency
-    const bufferPos = (this.bufferIndex % STROKE_BUFFER_SIZE) * 2;
-    this.pointsBuffer[bufferPos] = x;
-    this.pointsBuffer[bufferPos + 1] = y;
-
-    // §4.4: Delta-encoded ms from stroke start
-    this.timestampsBuffer[this.bufferIndex % STROKE_BUFFER_SIZE] = now - this.strokeStartTime;
-
-    // §4.4: Pressure proxy from velocity (dp/dt normalised 0–1)
+    // §4.4: Pressure proxy from velocity (higher velocity = lower pressure)
     const dt = now - this.prevTimestamp;
-    if (dt > 0 && this.prevTimestamp > 0) {
-      const dx = x - this.prevX;
-      const dy = y - this.prevY;
-      const velocity = Math.sqrt(dx * dx + dy * dy) / dt;
-      // Normalise to 0–1 (higher velocity = lower pressure proxy)
-      this.pressureBuffer[this.bufferIndex % STROKE_BUFFER_SIZE] = Math.max(0, Math.min(1, 1 - velocity * 5));
+    if (this.prevTimestamp > 0 && dt > 0) {
+      const velocity = Math.hypot(x - this.prevX, y - this.prevY) / dt;
+      this.pressure[i] = Math.max(0, Math.min(1, 1 - velocity * 5));
     } else {
-      this.pressureBuffer[this.bufferIndex % STROKE_BUFFER_SIZE] = 0.5;
+      this.pressure[i] = 0.5;
     }
 
     this.prevX = x;
     this.prevY = y;
     this.prevTimestamp = now;
-    this.bufferIndex++;
     this.pointCount++;
 
-    this.emit({
-      type: 'strokePoint',
-      strokeId: this.currentStrokeId ?? undefined,
-      point: { x, y },
-    });
+    this.emit({ type: 'strokePoint', strokeId: this.currentStrokeId ?? undefined, point: { x, y } });
   }
 
-  /** Start a new stroke */
-  private startStroke(): void {
-    this.currentStrokeId = uuid();
-    this.strokeStartTime = Date.now();
-    this.isDrawing = true;
-    this.pointCount = 0;
-    this.bufferIndex = 0;
-    this.prevTimestamp = 0;
-
-    this.emit({
-      type: 'strokeStart',
-      strokeId: this.currentStrokeId,
-    });
+  /**
+   * Deliberate pen-up while the hand is still tracked. The stroke completes after
+   * STROKE_END_MS unless drawing resumes first (so brief tracking glitches don't split strokes).
+   */
+  penUp(): void {
+    this.scheduleEnd(STROKE_END_MS);
   }
 
-  /** Complete the current stroke and return the data */
+  /** Hand lost mid-stroke: hold the buffer for OCCLUSION_BUFFER_MS before completing. §5.5 */
+  handLost(): void {
+    this.scheduleEnd(OCCLUSION_BUFFER_MS);
+  }
+
+  /** Complete the current stroke now. Returns it, or null if there was none / it was too short. */
   completeStroke(): CompletedStroke | null {
-    this.clearOcclusionTimer();
-
+    this.clearEndTimer();
     if (!this.isDrawing || !this.currentStrokeId) return null;
+
+    const strokeId = this.currentStrokeId;
 
     // §5.5: Discard strokes < 10 points — minimum viable stroke threshold
     if (this.pointCount < MIN_STROKE_POINTS) {
       this.resetBuffer();
+      this.emit({ type: 'strokeCancel', strokeId });
       return null;
     }
 
-    const actualPoints = Math.min(this.pointCount, STROKE_BUFFER_SIZE);
-    const completedStroke: CompletedStroke = {
-      strokeId: this.currentStrokeId,
-      points: new Float32Array(this.pointsBuffer.slice(0, actualPoints * 2)),
-      timestamps: new Uint32Array(this.timestampsBuffer.slice(0, actualPoints)),
-      pressure: new Float32Array(this.pressureBuffer.slice(0, actualPoints)),
+    const n = this.pointCount;
+    const completed: CompletedStroke = {
+      strokeId,
+      points: this.points.slice(0, n * 2),
+      timestamps: this.timestamps.slice(0, n),
+      pressure: this.pressure.slice(0, n),
     };
-
-    this.emit({
-      type: 'strokeComplete',
-      strokeId: this.currentStrokeId,
-      completedStroke,
-    });
 
     this.resetBuffer();
-    return completedStroke;
+    this.emit({ type: 'strokeComplete', strokeId, completedStroke: completed });
+    return completed;
   }
 
-  /** §5.5: Occlusion buffer — hold for 800ms before auto-completing */
-  private startOcclusionTimer(): void {
-    if (this.occlusionTimerId) return;
-    this.occlusionTimerId = setTimeout(() => {
-      this.completeStroke();
-    }, OCCLUSION_BUFFER_MS);
+  /** Abort the current stroke without emitting a completed stroke. */
+  cancelStroke(): void {
+    this.clearEndTimer();
+    if (!this.isDrawing) return;
+    const strokeId = this.currentStrokeId ?? undefined;
+    this.resetBuffer();
+    this.emit({ type: 'strokeCancel', strokeId });
   }
 
-  private clearOcclusionTimer(): void {
-    if (this.occlusionTimerId) {
-      clearTimeout(this.occlusionTimerId);
-      this.occlusionTimerId = null;
-    }
-  }
-
-  /** Reset the buffer for next stroke */
-  private resetBuffer(): void {
-    this.isDrawing = false;
-    this.currentStrokeId = null;
-    this.pointCount = 0;
-    this.bufferIndex = 0;
-    this.prevX = 0;
-    this.prevY = 0;
-    this.prevTimestamp = 0;
-  }
-
-  /** Get current buffer data for canvas rendering */
-  getDrawingPoints(): { points: Float32Array; count: number } {
-    const count = Math.min(this.pointCount, STROKE_BUFFER_SIZE);
-    return {
-      points: this.pointsBuffer,
-      count,
-    };
-  }
-
-  /** Check if currently drawing */
   getIsDrawing(): boolean {
     return this.isDrawing;
   }
 
   /** Destroy and cleanup */
   destroy(): void {
-    this.clearOcclusionTimer();
+    this.clearEndTimer();
     this.listeners.clear();
     this.resetBuffer();
+  }
+
+  // ─── internals ────────────────────────────────────────────────────────────
+
+  private startStroke(): void {
+    this.currentStrokeId = uuid();
+    this.strokeStartTime = performance.now();
+    this.isDrawing = true;
+    this.pointCount = 0;
+    this.prevTimestamp = 0;
+    this.emit({ type: 'strokeStart', strokeId: this.currentStrokeId });
+  }
+
+  private scheduleEnd(delayMs: number): void {
+    if (!this.isDrawing) return;
+    // A shorter pending timer wins; never extend an already-running one
+    if (this.endTimerId) return;
+    this.endTimerId = setTimeout(() => {
+      this.endTimerId = null;
+      this.completeStroke();
+    }, delayMs);
+  }
+
+  private clearEndTimer(): void {
+    if (this.endTimerId) {
+      clearTimeout(this.endTimerId);
+      this.endTimerId = null;
+    }
+  }
+
+  private ensureCapacity(needed: number): void {
+    if (needed <= this.capacity) return;
+    let next = this.capacity;
+    while (next < needed) next *= 2;
+
+    const points = new Float32Array(next * 2);
+    points.set(this.points);
+    const timestamps = new Uint32Array(next);
+    timestamps.set(this.timestamps);
+    const pressure = new Float32Array(next);
+    pressure.set(this.pressure);
+
+    this.points = points;
+    this.timestamps = timestamps;
+    this.pressure = pressure;
+    this.capacity = next;
+  }
+
+  private resetBuffer(): void {
+    this.isDrawing = false;
+    this.currentStrokeId = null;
+    this.pointCount = 0;
+    this.prevX = 0;
+    this.prevY = 0;
+    this.prevTimestamp = 0;
   }
 }

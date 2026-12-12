@@ -29,15 +29,26 @@ export interface GestureResult {
 /** MediaPipe hand landmark indices used by AirScribe (§5.2) */
 export const LANDMARK = {
   WRIST: 0,
+  THUMB_CMC: 1,
+  THUMB_MCP: 2,
+  THUMB_IP: 3,
   THUMB_TIP: 4,
   INDEX_MCP: 5,
   INDEX_PIP: 6,
   INDEX_DIP: 7,
   INDEX_TIP: 8,
   MIDDLE_MCP: 9,
+  MIDDLE_PIP: 10,
+  MIDDLE_DIP: 11,
   MIDDLE_TIP: 12,
   RING_MCP: 13,
+  RING_PIP: 14,
+  RING_DIP: 15,
+  RING_TIP: 16,
   PINKY_MCP: 17,
+  PINKY_PIP: 18,
+  PINKY_DIP: 19,
+  PINKY_TIP: 20,
 } as const;
 
 /** Single 3D landmark point from MediaPipe */
@@ -99,8 +110,7 @@ export type UIState =
   | 'undo'
   | 'clear'
   | 'confirm'
-  | 'error'
-  | 'training';
+  | 'error';
 
 /** Gesture status badge states (§3.2) */
 export type StatusBadgeState = 'idle' | 'tracking' | 'drawing' | 'paused' | 'error';
@@ -129,12 +139,15 @@ export interface FeedbackEntry {
   readonly id?: number; // auto-increment
   readonly userId: string;
   readonly strokeId: string;
+  /** The preprocessed 64×64 tensor (4096 floats) the model saw — not the raw stroke points. */
   readonly stroke: Float32Array;
   readonly predicted: string;
   readonly corrected: string;
   readonly modelId: string;
   readonly sessionId: string;
   readonly createdAt: string;
+  /** Set once the sample has been used by a training run. */
+  readonly consumed?: boolean;
 }
 
 // ─── Session (§8.3) ─────────────────────────────────────────────────────────
@@ -157,6 +170,16 @@ export interface RecognisedWord {
   readonly timestamp: number;
   readonly strokeId: string;
   readonly corrected?: string;
+  /** Per-character preprocessed tensors, used to turn a correction into training feedback. */
+  readonly samples?: ReadonlyArray<CharacterSample>;
+}
+
+/** One recognised character with the tensor the model saw (§6.5 feedback). */
+export interface CharacterSample {
+  readonly strokeId: string;
+  readonly tensor: Float32Array;
+  readonly predicted: string;
+  readonly confidence: number;
 }
 
 // ─── Settings (§3.2, §8.3) ──────────────────────────────────────────────────

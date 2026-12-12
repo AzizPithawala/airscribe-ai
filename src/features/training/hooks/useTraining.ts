@@ -1,7 +1,8 @@
 /**
  * AirScribe AI — useTraining Hook
- * §6.5: Self-Learning Pipeline wired to UI
- * Polls for training readiness, triggers training, updates model store
+ * §6.5: Self-Learning Pipeline wired to the UI. Periodically checks whether a training run is
+ * possible (consent given, enough unused feedback, a trainer installed) and runs it in the
+ * background, reflecting progress in modelStore.isTraining (never in the interaction state).
  */
 
 import { useCallback, useEffect, useRef } from 'react';
@@ -9,101 +10,51 @@ import { useModelStore } from '../../../store/modelStore';
 import { useSessionStore } from '../../../store/sessionStore';
 import { useSettingsStore } from '../../../store/settingsStore';
 import { trainingService } from '../services/TrainingService';
-import { db } from '../../../shared/db';
+import { LOCAL_USER_ID } from '../feedback';
 
 const TRAINING_CHECK_INTERVAL_MS = 5 * 60 * 1000; // Check every 5 minutes
 
 export function useTraining() {
-  const activeModelId = useModelStore((s) => s.activeModelId);
-  const sessionAccuracy = useModelStore((s) => s.sessionAccuracy);
-  const setActiveModelId = useModelStore((s) => s.setActiveModelId);
-  const setPendingFeedbackCount = useModelStore((s) => s.setPendingFeedbackCount);
-  const setLastTrainedAt = useModelStore((s) => s.setLastTrainedAt);
-  const setUIState = useSessionStore((s) => s.setUIState);
-  const showToast = useSessionStore((s) => s.showToast);
   const consentGiven = useSettingsStore((s) => s.consentGiven);
-
-  const userId = 'local-user'; // §9.1: Local anonymous user
   const isTrainingRef = useRef(false);
 
-  /** Run training if conditions are met */
+  /** Run training if conditions are met. Reads current store state, so it has no changing deps. */
   const runTrainingIfReady = useCallback(async () => {
-    if (!consentGiven) return;
     if (isTrainingRef.current) return;
+    if (!(await trainingService.canTrain(LOCAL_USER_ID))) return;
 
-    const canTrain = await trainingService.canTrain(userId);
-    if (!canTrain) return;
+    const model = useModelStore.getState();
+    const session = useSessionStore.getState();
 
     isTrainingRef.current = true;
-    setUIState('training');
-
+    model.setTraining(true);
     try {
-      const result = await trainingService.checkAndTrain(
-        userId,
-        activeModelId,
-        sessionAccuracy
-      );
+      const result = await trainingService.checkAndTrain(LOCAL_USER_ID, model.activeModelId);
+      if (!result.ok || !result.value) return;
 
-      if (result.ok && result.value) {
-        const training = result.value;
-
-        if (training.promoted !== 'rejected') {
-          setActiveModelId(training.modelId);
-          setLastTrainedAt(new Date().toISOString());
-          showToast(
-            `Model improved! Accuracy: ${(training.validationAccuracy * 100).toFixed(1)}%`,
-            'success'
-          );
-        } else {
-          showToast('Training rejected — regression detected. Keeping current model.', 'info');
-        }
+      const training = result.value;
+      if (training.promoted === 'rejected') {
+        session.showToast('Training rejected — regression detected. Keeping current model.', 'info');
+      } else {
+        model.setLastTrainedAt(new Date().toISOString());
+        session.showToast(
+          `New model candidate ready (accuracy ${(training.validationAccuracy * 100).toFixed(1)}%)`,
+          'success'
+        );
       }
-    } catch {
-      // Non-critical — training is background task
     } finally {
       isTrainingRef.current = false;
-      setUIState('idle');
+      useModelStore.getState().setTraining(false);
     }
-  }, [consentGiven, activeModelId, sessionAccuracy, setActiveModelId, setLastTrainedAt, setUIState, showToast]);
+  }, []);
 
-  /** Record user correction as feedback */
-  const recordFeedback = useCallback(
-    async (params: {
-      strokeId: string;
-      stroke: Float32Array;
-      predicted: string;
-      corrected: string;
-      sessionId: string;
-    }) => {
-      if (!consentGiven) return;
-
-      await trainingService.recordFeedback({
-        userId,
-        ...params,
-        modelId: activeModelId,
-      });
-
-      // Update pending count in store
-      try {
-        const count = await db.feedback.where('userId').equals(userId).count();
-        setPendingFeedbackCount(count);
-      } catch {
-        // Non-critical
-      }
-    },
-    [consentGiven, activeModelId, setPendingFeedbackCount]
-  );
-
-  // §6.5: Periodic training check
+  // §6.5: Periodic training check — only with consent
   useEffect(() => {
     if (!consentGiven) return;
-
-    const interval = setInterval(runTrainingIfReady, TRAINING_CHECK_INTERVAL_MS);
-    // Also check on mount
-    runTrainingIfReady();
-
+    const interval = setInterval(() => void runTrainingIfReady(), TRAINING_CHECK_INTERVAL_MS);
+    void runTrainingIfReady();
     return () => clearInterval(interval);
   }, [consentGiven, runTrainingIfReady]);
 
-  return { runTrainingIfReady, recordFeedback };
+  return { runTrainingIfReady };
 }

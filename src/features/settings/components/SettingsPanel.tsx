@@ -4,32 +4,35 @@
  * §8.3: settings table: handPreference, sensitivity, language, theme, consentGiven
  */
 
-import { memo, useCallback, useState } from 'react';
+import { memo, useCallback, useRef, useState } from 'react';
 import { useSettingsStore } from '../../../store/settingsStore';
-import type { HandPreference, WritingStyle, ThemePreference } from '../../../types';
+import { useSessionStore } from '../../../store/sessionStore';
+import { clearCalibrationFlags } from '../../calibration/hooks/useCalibration';
+import { useModalEscape } from '../../../shared/hooks/useModalEscape';
+import { useDialogFocus } from '../../../shared/hooks/useDialogFocus';
+import type { ThemePreference } from '../../../types';
 
 interface SettingsPanelProps {
   readonly onClose: () => void;
 }
 
 function SettingsPanelInner({ onClose }: SettingsPanelProps) {
-  const {
-    handPreference,
-    sensitivity,
-    language,
-    writingStyle,
-    theme,
-    consentGiven,
-    setHandPreference,
-    setSensitivity,
-    setLanguage,
-    setWritingStyle,
-    setTheme,
-    grantConsent,
-    revokeConsent,
-  } = useSettingsStore();
+  const sensitivity = useSettingsStore((s) => s.sensitivity);
+  const theme = useSettingsStore((s) => s.theme);
+  const consentGiven = useSettingsStore((s) => s.consentGiven);
+  const setSensitivity = useSettingsStore((s) => s.setSensitivity);
+  const setTheme = useSettingsStore((s) => s.setTheme);
+  const grantConsent = useSettingsStore((s) => s.grantConsent);
+  const revokeConsent = useSettingsStore((s) => s.revokeConsent);
+  const openCalibration = useSessionStore((s) => s.openCalibration);
 
   const [showConsentConfirm, setShowConsentConfirm] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useDialogFocus(dialogRef);
+
+  // Escape closes the confirmation first (it sits on top), then the panel itself
+  useModalEscape(!showConsentConfirm, onClose);
+  useModalEscape(showConsentConfirm, () => setShowConsentConfirm(false));
 
   const handleSensitivityChange = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -47,16 +50,16 @@ function SettingsPanelInner({ onClose }: SettingsPanelProps) {
   }, [consentGiven, grantConsent]);
 
   const handleResetCalibration = useCallback(() => {
-    localStorage.removeItem('airscribe-calibrated');
-    localStorage.removeItem('airscribe-calibration-skipped');
+    clearCalibrationFlags();
     onClose();
-    // Reload to trigger calibration wizard
-    window.location.reload();
-  }, [onClose]);
+    openCalibration(); // reopen the wizard in place — no page reload
+  }, [onClose, openCalibration]);
 
   return (
     <div
+      ref={dialogRef}
       className="settings-panel"
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label="Settings"
@@ -88,7 +91,7 @@ function SettingsPanelInner({ onClose }: SettingsPanelProps) {
         <div className="settings-panel__body">
           {/* ── Section: Appearance ── */}
           <SettingsSection title="Appearance" icon="🎨">
-            <SettingsRow label="Theme" htmlFor="settings-theme">
+            <SettingsRow label="Theme">
               <div className="settings-segment" role="group" aria-label="Theme selection">
                 {(['light', 'dark', 'system'] as ThemePreference[]).map((t) => (
                   <button
@@ -106,40 +109,8 @@ function SettingsPanelInner({ onClose }: SettingsPanelProps) {
           </SettingsSection>
 
           {/* ── Section: Writing ── */}
-          <SettingsSection title="Writing" icon="✍️">
-            <SettingsRow label="Hand Preference" htmlFor="settings-hand">
-              <div className="settings-segment" role="group" aria-label="Hand preference">
-                {(['left', 'right'] as HandPreference[]).map((h) => (
-                  <button
-                    key={h}
-                    id={`settings-hand-${h}`}
-                    className={`settings-segment__btn ${handPreference === h ? 'settings-segment__btn--active' : ''}`}
-                    onClick={() => setHandPreference(h)}
-                    aria-pressed={handPreference === h}
-                  >
-                    {h === 'left' ? '🤚 Left' : '✋ Right'}
-                  </button>
-                ))}
-              </div>
-            </SettingsRow>
-
-            <SettingsRow label="Writing Style" htmlFor="settings-style">
-              <div className="settings-segment" role="group" aria-label="Writing style">
-                {(['block', 'print', 'cursive'] as WritingStyle[]).map((s) => (
-                  <button
-                    key={s}
-                    id={`settings-style-${s}`}
-                    className={`settings-segment__btn ${writingStyle === s ? 'settings-segment__btn--active' : ''}`}
-                    onClick={() => setWritingStyle(s)}
-                    aria-pressed={writingStyle === s}
-                  >
-                    {s.charAt(0).toUpperCase() + s.slice(1)}
-                  </button>
-                ))}
-              </div>
-            </SettingsRow>
-
-            <SettingsRow label={`Sensitivity: ${Math.round(sensitivity * 100)}%`} htmlFor="settings-sensitivity">
+          <SettingsSection title="Pen" icon="✍️">
+            <SettingsRow label={`Pen responsiveness: ${Math.round(sensitivity * 100)}%`} htmlFor="settings-sensitivity">
               <input
                 type="range"
                 id="settings-sensitivity"
@@ -154,26 +125,9 @@ function SettingsPanelInner({ onClose }: SettingsPanelProps) {
                 aria-valuenow={Math.round(sensitivity * 100)}
               />
               <div className="settings-slider-labels">
-                <span>Low</span>
-                <span>High</span>
+                <span>Smoother</span>
+                <span>Faster</span>
               </div>
-            </SettingsRow>
-
-            <SettingsRow label="Language" htmlFor="settings-language">
-              <select
-                id="settings-language"
-                className="settings-select"
-                value={language}
-                onChange={(e) => setLanguage(e.target.value)}
-              >
-                <option value="en-US">English (US)</option>
-                <option value="en-GB">English (UK)</option>
-                <option value="es-ES">Español</option>
-                <option value="fr-FR">Français</option>
-                <option value="de-DE">Deutsch</option>
-                <option value="zh-CN">中文 (简体)</option>
-                <option value="ar-SA">العربية</option>
-              </select>
             </SettingsRow>
           </SettingsSection>
 

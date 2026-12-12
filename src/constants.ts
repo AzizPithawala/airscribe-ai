@@ -20,25 +20,55 @@ export const MIN_TRACKING_CONFIDENCE = 0.65;
 
 // ─── Gesture Thresholds (§5.3) ──────────────────────────────────────────────
 
-/** Drawing gesture confidence threshold. §5.3 */
-export const DRAW_GESTURE_THRESHOLD = 0.7;
+/** Drawing gesture confidence threshold (0–1 extension score). §5.3 */
+export const DRAW_GESTURE_THRESHOLD = 0.5;
+
+/**
+ * A finger counts as extended when its tip is at least this many times farther from the
+ * wrist than its PIP joint. Ratio-based, so it is independent of hand size and rotation.
+ */
+export const FINGER_EXTENSION_RATIO = 1.2;
+
+/** Extra ratio (above 1.0) at which the draw-gesture extension score saturates at 1. §5.3 */
+export const DRAW_EXTENSION_SPAN = 0.4;
+
+/** Thumb counts as extended when tip→index-MCP distance exceeds this fraction of palm size. */
+/** A finger counts as curled below this wrist→tip / wrist→PIP ratio (real curled fingers seen from the front sit around 0.9–1.1). */
+export const FINGER_CURL_RATIO = 1.15;
+
+export const THUMB_EXTENSION_RATIO = 0.7;
+
+/** Consecutive frames a gesture must be seen before it starts (debounce). */
+export const GESTURE_ENTER_FRAMES = 3;
+
+/** Consecutive frames a gesture must be missing before it ends (hysteresis). */
+export const GESTURE_EXIT_FRAMES = 3;
+
+/** Draw gesture needs more tolerance to brief tracking glitches mid-stroke. */
+export const DRAW_EXIT_FRAMES = 8;
+
+/** Minimum ms between two firings of the same discrete gesture action. */
+export const GESTURE_COOLDOWN_MS = 800;
 
 /** Palm clear gesture hold time in ms to prevent accidental clears. §5.3 */
 export const PALM_CLEAR_HOLD_MS = 400;
 
-/** Palm normal z-component threshold for palm facing camera. §5.3 */
-export const PALM_NORMAL_Z_THRESHOLD = 0.5;
+/** A fist must be held this long to pause/resume — closing the hand after a stroke must not pause. */
+export const FIST_PAUSE_HOLD_MS = 1000;
 
-/** Minimum finger extension above MCP for open palm detection. §5.3 */
-export const FINGER_EXTENSION_THRESHOLD = 0.15;
+/** |z| of the unit palm normal above which the palm is considered facing the camera. §5.3 */
+export const PALM_NORMAL_Z_THRESHOLD = 0.5;
 
 // ─── Stroke Processing (§5.4, §5.5) ─────────────────────────────────────────
 
-/** Circular stroke buffer capacity — points beyond composited to offscreen canvas. §4.4 */
+/** Initial stroke buffer capacity in points; the buffer grows by doubling. §4.4 */
 export const STROKE_BUFFER_SIZE = 512;
 
 /** Outlier rejection: points > N standard deviations from rolling mean velocity. §5.4 */
 export const OUTLIER_STD_DEVS = 3;
+
+/** Rolling window (in kept steps) used to estimate mean/std velocity for outlier rejection. §5.4 */
+export const OUTLIER_WINDOW = 15;
 
 /** Ramer-Douglas-Peucker epsilon for temporal downsampling. §5.4 */
 export const RDP_EPSILON = 0.005;
@@ -49,6 +79,9 @@ export const MAX_POINTS_PER_STROKE = 100;
 /** Catmull-Rom spline tension parameter. §5.4 */
 export const CATMULL_ROM_TENSION = 0.5;
 
+/** Interpolated samples per segment when smoothing with Catmull-Rom. §5.4 */
+export const CATMULL_ROM_STEPS = 10;
+
 /** CNN input grid size in pixels. §5.4 */
 export const CNN_INPUT_SIZE = 64;
 
@@ -58,22 +91,37 @@ export const CNN_INPUT_PADDING = 4;
 /** Minimum viable stroke threshold — strokes below this are noise. §5.5 */
 export const MIN_STROKE_POINTS = 10;
 
-/** Occlusion buffer hold time in ms before auto-completing stroke. §5.5 */
+/** Occlusion buffer hold time in ms before auto-completing stroke when the hand is lost. §5.5 */
 export const OCCLUSION_BUFFER_MS = 800;
+
+/** Delay in ms before a deliberate pen-up (hand still tracked) completes the stroke. */
+export const STROKE_END_MS = 250;
+
+/** Pause in ms after the last stroke before the buffered strokes are recognised as one character. */
+export const CHAR_PAUSE_MS = 500;
+
+/** Pause in ms after the last character before the pending characters are committed as a word. */
+export const WORD_PAUSE_MS = 1500;
+
+/** A new stroke starting this fraction of the current glyph width to the right begins a new character. */
+export const CHAR_GAP_RATIO = 0.25;
+
+/** Hard cap on points in one stroke; the stroke is split beyond it. */
+export const MAX_STROKE_POINTS = 4096;
 
 /** Total float values in preprocessed tensor (64×64). §5.4 */
 export const TENSOR_SIZE = 4096;
 
 // ─── Recognition & Confidence (§6.1, §6.3) ──────────────────────────────────
 
+/** Identifier of the bundled base model (file: public/models/<id>.onnx). §6.4 */
+export const DEFAULT_MODEL_ID = 'base-cnn-v1';
+
 /** High confidence threshold — predictions above this are accepted as-is. §3.3 */
 export const HIGH_CONFIDENCE_THRESHOLD = 0.92;
 
 /** Low confidence threshold — below this triggers NLP + correction UI. §6.3, §3.3 */
 export const MIN_CONFIDENCE = 0.85;
-
-/** Landmark confidence fallback threshold — use DIP instead of tip. §5.5 */
-export const LANDMARK_CONFIDENCE_FALLBACK = 0.6;
 
 // ─── Self-Learning (§6.5) ───────────────────────────────────────────────────
 
@@ -82,6 +130,12 @@ export const TRAIN_SAMPLE_THRESHOLD = 50;
 
 /** Minimum hours since last training before allowing retrain. §6.5 */
 export const TRAIN_COOLDOWN_HOURS = 1;
+
+/** Fraction of feedback samples held out (deterministically, by stroke id) for validation. §6.4 */
+export const HOLDOUT_FRACTION = 0.2;
+
+/** Minimum held-out samples needed for a meaningful validation. §6.4 */
+export const MIN_HOLDOUT_SAMPLES = 5;
 
 /** Regression delta threshold — model rejected if accuracy drops more than this. §6.4 */
 export const REGRESSION_THRESHOLD = -0.01;

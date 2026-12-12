@@ -5,27 +5,13 @@
  * §3.3: low-confidence — "Word appears amber, correction banner, vibration hint"
  */
 
-import { memo, useEffect, useState } from 'react';
+import { memo } from 'react';
 import { useSessionStore } from '../../../store/sessionStore';
-import { HIGH_CONFIDENCE_THRESHOLD } from '../../../constants';
+import { confidenceLevel } from '../../../shared/confidence';
 
 function InferenceOverlayInner() {
   const uiState = useSessionStore((s) => s.uiState);
-  const words = useSessionStore((s) => s.words);
-  const [lastResult, setLastResult] = useState<{ text: string; confidence: number } | null>(null);
-
-  // Capture the latest word when high/low confidence state fires
-  useEffect(() => {
-    if (uiState === 'high-confidence' || uiState === 'low-confidence') {
-      const latest = words[words.length - 1];
-      if (latest) {
-        setLastResult({ text: latest.text, confidence: latest.confidence });
-        // Auto-clear after display
-        const timer = setTimeout(() => setLastResult(null), 1200);
-        return () => clearTimeout(timer);
-      }
-    }
-  }, [uiState, words]);
+  const lastRecognition = useSessionStore((s) => s.lastRecognition);
 
   // Show inference spinner during word-complete
   if (uiState === 'word-complete') {
@@ -37,10 +23,9 @@ function InferenceOverlayInner() {
     );
   }
 
-  // Show result flash for high/low confidence
-  if (lastResult) {
-    const isHigh = lastResult.confidence >= HIGH_CONFIDENCE_THRESHOLD;
-    const level = isHigh ? 'high' : 'low';
+  // Result flash: the pipeline returns the UI to idle after RESULT_DISPLAY_MS
+  if ((uiState === 'high-confidence' || uiState === 'low-confidence') && lastRecognition) {
+    const level = confidenceLevel(lastRecognition.confidence) === 'high' ? 'high' : 'low';
 
     return (
       <div
@@ -48,9 +33,9 @@ function InferenceOverlayInner() {
         id="inference-result"
         aria-live="assertive"
       >
-        <span>{lastResult.text}</span>
+        <span>{lastRecognition.text}</span>
         <span className="latency-badge" style={{ marginLeft: '8px' }}>
-          {(lastResult.confidence * 100).toFixed(0)}%
+          {(lastRecognition.confidence * 100).toFixed(0)}%
         </span>
       </div>
     );

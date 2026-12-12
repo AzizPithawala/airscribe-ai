@@ -1,12 +1,10 @@
 /**
  * AirScribe AI — Predict API Client
- * §7.1: Base Configuration
- * §7.2: POST /predict, POST /predict/batch
- * §7.3: Error Code Reference
+ * §7.1: Base Configuration · §7.2: POST /predict, POST /predict/batch · §7.3: Error Codes
  *
- * Note: In Phase 1-2 (Beta, <1,000 users), all inference runs client-side via ONNX.
- * This API client is prepared for Phase 2+ when server-side inference is available.
- * §11.3: "Phase 1 Beta — Single serverless deployment; IndexedDB only; no training server needed"
+ * NOT USED YET. Phase 1–2 (Beta) runs all inference on-device via ONNX (§11.3), and nothing in
+ * the app imports this module — so no stroke data ever leaves the browser. It is kept for the
+ * later server-inference phase; before wiring it in, make the privacy copy in the UI reflect it.
  */
 
 import { z } from 'zod';
@@ -18,151 +16,100 @@ import { API_BASE_URL, PREDICT_TIMEOUT_MS } from '../../../constants';
 const PredictionResponseSchema = z.object({
   text: z.string(),
   confidence: z.number().min(0).max(1),
-  alternatives: z.array(
-    z.object({
-      text: z.string(),
-      confidence: z.number().min(0).max(1),
-    })
-  ),
+  alternatives: z.array(z.object({ text: z.string(), confidence: z.number().min(0).max(1) })),
   latencyMs: z.number().int(),
-  modelId: z.string().uuid(),
+  // Model ids are registry names like "base-cnn-v1" or "cnn-v1733000000000", not UUIDs
+  modelId: z.string().min(1),
 });
 
 const ErrorResponseSchema = z.object({
-  error: z.object({
-    code: z.string(),
-    message: z.string(),
-  }),
+  error: z.object({ code: z.string(), message: z.string() }),
 });
 
-// ─── API Client ──────────────────────────────────────────────────────────────
+function failure(error: string, modelId?: string): Prediction {
+  return { text: null, confidence: 0, alternatives: [], modelId: modelId ?? 'unknown', latencyMs: 0, error };
+}
 
-/**
- * §7.2: POST /predict
- * Runs inference on a preprocessed stroke and returns text prediction
- */
+/** POST with a timeout. Always clears the timer, even when fetch throws. */
+async function postJson(path: string, body: unknown, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(`${API_BASE_URL}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' }, // Authorization added when auth exists
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+/** Parse a JSON body, or null if it is not JSON (e.g. an HTML error page from a proxy). */
+async function readJson(response: Response): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch {
+    return null;
+  }
+}
+
+function errorCode(err: unknown): string {
+  return err instanceof Error && err.name === 'AbortError' ? 'TIMEOUT' : 'NETWORK_ERROR';
+}
+
+/** §7.2: POST /predict — runs inference on a preprocessed stroke. */
 export async function predictAPI(
   stroke: Float32Array,
   mode: InferenceMode,
   modelId?: string
 ): Promise<Prediction> {
   try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), PREDICT_TIMEOUT_MS);
-
-    const response = await fetch(`${API_BASE_URL}/predict`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        // Authorization header added when auth is implemented
-      },
-      body: JSON.stringify({
-        stroke: Array.from(stroke),
-        mode,
-        ...(modelId ? { modelId } : {}),
-      }),
-      signal: controller.signal,
-    });
-
-    clearTimeout(timeoutId);
+    const response = await postJson(
+      '/predict',
+      { stroke: Array.from(stroke), mode, ...(modelId ? { modelId } : {}) },
+      PREDICT_TIMEOUT_MS
+    );
+    const data = await readJson(response);
 
     if (!response.ok) {
-      const errorData = await response.json();
-      const parsed = ErrorResponseSchema.safeParse(errorData);
-      const errorCode = parsed.success ? parsed.data.error.code : 'UNKNOWN_ERROR';
-
-      return {
-        text: null,
-        confidence: 0,
-        alternatives: [],
-        modelId: modelId ?? 'unknown',
-        latencyMs: 0,
-        error: errorCode,
-      };
+      const parsed = ErrorResponseSchema.safeParse(data);
+      return failure(parsed.success ? parsed.data.error.code : `HTTP_${response.status}`, modelId);
     }
 
-    const data = await response.json();
     const parsed = PredictionResponseSchema.safeParse(data);
+    if (!parsed.success) return failure('INVALID_RESPONSE', modelId);
 
-    if (!parsed.success) {
-      return {
-        text: null,
-        confidence: 0,
-        alternatives: [],
-        modelId: modelId ?? 'unknown',
-        latencyMs: 0,
-        error: 'INVALID_RESPONSE',
-      };
-    }
-
-    return {
-      ...parsed.data,
-      modelId: modelId ?? parsed.data.modelId,
-    };
+    return { ...parsed.data, modelId: modelId ?? parsed.data.modelId };
   } catch (err) {
-    return {
-      text: null,
-      confidence: 0,
-      alternatives: [],
-      modelId: modelId ?? 'unknown',
-      latencyMs: 0,
-      error: err instanceof Error && err.name === 'AbortError' ? 'TIMEOUT' : 'NETWORK_ERROR',
-    };
+    return failure(errorCode(err), modelId);
   }
 }
 
-/**
- * §7.2: POST /predict/batch
- * Maximum 20 strokes per batch. Rate limit: 10 requests/minute.
- */
+/** §7.2: POST /predict/batch — maximum 20 strokes per batch. */
 export async function predictBatchAPI(
   strokes: Float32Array[],
   mode: InferenceMode,
   modelId?: string
 ): Promise<Prediction[]> {
-  if (strokes.length > 20) {
-    return strokes.map(() => ({
-      text: null,
-      confidence: 0,
-      alternatives: [],
-      modelId: modelId ?? 'unknown',
-      latencyMs: 0,
-      error: 'BATCH_TOO_LARGE',
-    }));
-  }
+  const failAll = (error: string) => strokes.map(() => failure(error, modelId));
+
+  if (strokes.length > 20) return failAll('BATCH_TOO_LARGE');
 
   try {
-    const response = await fetch(`${API_BASE_URL}/predict/batch`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        strokes: strokes.map((s) => Array.from(s)),
-        mode,
-        ...(modelId ? { modelId } : {}),
-      }),
-    });
+    const response = await postJson(
+      '/predict/batch',
+      { strokes: strokes.map((s) => Array.from(s)), mode, ...(modelId ? { modelId } : {}) },
+      PREDICT_TIMEOUT_MS
+    );
+    if (!response.ok) return failAll('INFERENCE_FAILED');
 
-    if (!response.ok) {
-      return strokes.map(() => ({
-        text: null,
-        confidence: 0,
-        alternatives: [],
-        modelId: modelId ?? 'unknown',
-        latencyMs: 0,
-        error: 'INFERENCE_FAILED',
-      }));
-    }
+    const parsed = z.array(PredictionResponseSchema).safeParse(await readJson(response));
+    if (!parsed.success || parsed.data.length !== strokes.length) return failAll('INVALID_RESPONSE');
 
-    const data = await response.json();
-    return Array.isArray(data) ? data : [];
-  } catch {
-    return strokes.map(() => ({
-      text: null,
-      confidence: 0,
-      alternatives: [],
-      modelId: modelId ?? 'unknown',
-      latencyMs: 0,
-      error: 'NETWORK_ERROR',
-    }));
+    return parsed.data.map((p) => ({ ...p, modelId: modelId ?? p.modelId }));
+  } catch (err) {
+    return failAll(errorCode(err));
   }
 }
