@@ -38,6 +38,18 @@ interface SessionState {
   // Last detected gesture
   readonly lastGesture: GestureType;
 
+  // Capture is suspended (pause gesture / Space) or by a modal such as the calibration wizard
+  readonly paused: boolean;
+
+  // Calibration wizard visibility (first launch, or Settings → Recalibrate)
+  readonly calibrationOpen: boolean;
+
+  // Most recent recognised character, shown briefly by InferenceOverlay (§3.3)
+  readonly lastRecognition: { text: string; confidence: number } | null;
+
+  // Characters recognised so far in the word being written (committed to `words` after a pause)
+  readonly pendingWord: string;
+
   // Actions
   setUIState: (state: UIState) => void;
   setBadgeState: (state: StatusBadgeState) => void;
@@ -53,6 +65,11 @@ interface SessionState {
   showToast: (message: string, type: 'success' | 'error' | 'info') => void;
   clearToast: () => void;
   setLastGesture: (gesture: GestureType) => void;
+  setPaused: (paused: boolean) => void;
+  openCalibration: () => void;
+  closeCalibration: () => void;
+  setPendingWord: (text: string) => void;
+  setLastRecognition: (result: { text: string; confidence: number } | null) => void;
   exportText: () => string;
   resetSession: () => void;
 }
@@ -78,6 +95,11 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   toast: null,
 
   lastGesture: 'none',
+
+  paused: false,
+  pendingWord: '',
+  lastRecognition: null,
+  calibrationOpen: false,
 
   setUIState: (uiState) => set({ uiState }),
   setBadgeState: (badgeState) => set({ badgeState }),
@@ -125,6 +147,11 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   clearToast: () => set({ toast: null }),
 
   setLastGesture: (lastGesture) => set({ lastGesture }),
+  setPaused: (paused) => set({ paused }),
+  openCalibration: () => set({ calibrationOpen: true }),
+  closeCalibration: () => set({ calibrationOpen: false }),
+  setPendingWord: (pendingWord) => set({ pendingWord }),
+  setLastRecognition: (lastRecognition) => set({ lastRecognition }),
 
   exportText: () => get().currentText,
 
@@ -134,6 +161,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       startedAt: new Date().toISOString(),
       words: [],
       currentText: '',
+      pendingWord: '',
+      paused: false,
       uiState: 'idle',
       correctionDrawerOpen: false,
       selectedWordId: null,

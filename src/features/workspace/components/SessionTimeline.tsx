@@ -9,19 +9,18 @@
 import { memo, useCallback } from 'react';
 import { useSessionStore } from '../../../store/sessionStore';
 import { MIN_CONFIDENCE } from '../../../constants';
+import { confidenceLevel } from '../../../shared/confidence';
 import type { RecognisedWord } from '../../../types';
 
 function SessionTimelineInner() {
   const words = useSessionStore((s) => s.words);
   const openCorrectionDrawer = useSessionStore((s) => s.openCorrectionDrawer);
   const currentText = useSessionStore((s) => s.currentText);
+  const pendingWord = useSessionStore((s) => s.pendingWord);
 
+  // Any word can be corrected, not only low-confidence ones
   const handleWordClick = useCallback(
-    (word: RecognisedWord) => {
-      if (word.confidence < MIN_CONFIDENCE) {
-        openCorrectionDrawer(word.id);
-      }
-    },
+    (word: RecognisedWord) => openCorrectionDrawer(word.id),
     [openCorrectionDrawer]
   );
 
@@ -31,7 +30,7 @@ function SessionTimelineInner() {
         Recognised Text
       </div>
 
-      {words.length === 0 ? (
+      {words.length === 0 && !pendingWord ? (
         <p
           style={{
             font: 'var(--text-body)',
@@ -58,6 +57,12 @@ function SessionTimelineInner() {
             aria-live="polite"
           >
             {currentText}
+            {pendingWord && (
+              <span style={{ opacity: 0.55, fontStyle: 'italic' }}>
+                {currentText ? ' ' : ''}
+                {pendingWord}…
+              </span>
+            )}
           </div>
 
           {/* Word timeline */}
@@ -78,14 +83,13 @@ function SessionTimelineInner() {
                 onClick={() => handleWordClick(word)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
                     handleWordClick(word);
                   }
                 }}
                 tabIndex={0}
                 title={`Confidence: ${(word.confidence * 100).toFixed(1)}%`}
-                aria-label={`${word.corrected ?? word.text}, confidence ${(word.confidence * 100).toFixed(0)}%${
-                  word.confidence < MIN_CONFIDENCE ? '. Activate to correct.' : ''
-                }`}
+                aria-label={`${word.corrected ?? word.text}, confidence ${(word.confidence * 100).toFixed(0)}%. Activate to correct.`}
               >
                 <span>{word.corrected ?? word.text}</span>
                 <ConfidencePill confidence={word.confidence} />
@@ -100,8 +104,7 @@ function SessionTimelineInner() {
 
 /** §3.2: ConfidenceIndicator — horizontal pill colour-coded by confidence */
 function ConfidencePill({ confidence }: { confidence: number }) {
-  const level =
-    confidence >= 0.92 ? 'high' : confidence >= 0.85 ? 'medium' : 'low';
+  const level = confidenceLevel(confidence);
 
   return (
     <span

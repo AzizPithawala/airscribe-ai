@@ -4,8 +4,13 @@
  * §4.5: "MediaPipe Hands results are processed and immediately discarded"
  * §11.2: "Lazy load MediaPipe: defer loading until camera permission granted"
  *
- * CDN approach: @mediapipe/hands is CDN-first. We inject a <script> tag so
- * the library attaches window.Hands. ES module import returns undefined.
+ * MediaPipe Hands is self-hosted (public/mediapipe/hands, copied from node_modules by
+ * scripts/copy-mediapipe.mjs) so no third-party request is made and the on-device
+ * privacy claim is literally true. The library attaches `window.Hands` via a <script> tag.
+ *
+ * Lifecycle safety: every start/stop bumps `generationRef`; every `await` re-checks it, so a
+ * stopCamera() (or a second requestCamera()) can never leave a stale detection loop running
+ * or a camera stream open.
  */
 
 import { useEffect, useRef, useCallback, useState } from 'react';
@@ -18,15 +23,16 @@ import {
 } from '../../../constants';
 import type { LandmarkPoint } from '../../../types';
 
-const MEDIAPIPE_CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240';
+const MEDIAPIPE_BASE = `${import.meta.env.BASE_URL}mediapipe/hands`;
 
 interface UseWebcamOptions {
+  /** The <video> element ref (shared with useCanvas, which needs the video size). */
+  videoRef: React.RefObject<HTMLVideoElement | null>;
   onHandResults: (landmarks: LandmarkPoint[]) => void;
   onNoHand: () => void;
 }
 
 interface UseWebcamReturn {
-  videoRef: React.RefObject<HTMLVideoElement | null>;
   isLoading: boolean;
   isModelReady: boolean;
   cameraActive: boolean;
@@ -50,17 +56,15 @@ interface MediaPipeHands {
 
 declare global {
   interface Window {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     Hands: new (config: { locateFile: (file: string) => string }) => MediaPipeHands;
   }
 }
 
-/** Inject a <script> tag; resolves when loaded, idempotent for same src. */
+/** Inject a <script> tag; resolves when loaded, idempotent for the same src. */
 function loadScript(src: string): Promise<void> {
   return new Promise((resolve, reject) => {
-    if (document.querySelector(`script[src="${src}"]`)) {
-      // Already injected — wait a tick then resolve (might still be loading)
-      const existing = document.querySelector(`script[src="${src}"]`) as HTMLScriptElement;
+    const existing = document.querySelector<HTMLScriptElement>(`script[src="${src}"]`);
+    if (existing) {
       if (existing.dataset.loaded === 'true') {
         resolve();
       } else {
@@ -71,7 +75,6 @@ function loadScript(src: string): Promise<void> {
     }
     const script = document.createElement('script');
     script.src = src;
-    script.crossOrigin = 'anonymous';
     script.onload = () => {
       script.dataset.loaded = 'true';
       resolve();
@@ -81,12 +84,25 @@ function loadScript(src: string): Promise<void> {
   });
 }
 
-export function useWebcam({ onHandResults, onNoHand }: UseWebcamOptions): UseWebcamReturn {
-  const videoRef = useRef<HTMLVideoElement | null>(null);
+/** Wait (up to `timeoutMs`) for the <video> to be mounted — it only renders once loading starts. */
+async function waitForElement<T>(get: () => T | null, timeoutMs: number): Promise<T | null> {
+  const deadline = performance.now() + timeoutMs;
+  let el = get();
+  while (!el && performance.now() < deadline) {
+    await new Promise((r) => requestAnimationFrame(r));
+    el = get();
+  }
+  return el;
+}
+
+export function useWebcam({ videoRef, onHandResults, onNoHand }: UseWebcamOptions): UseWebcamReturn {
   const handsRef = useRef<MediaPipeHands | null>(null);
   const rafIdRef = useRef<number>(0);
   const streamRef = useRef<MediaStream | null>(null);
-  // Stable callbacks refs so the rAF loop always calls the latest version
+  const generationRef = useRef(0);
+  const modelReadyRef = useRef(false);
+
+  // Latest callbacks, so the detection loop never captures stale closures
   const onHandResultsRef = useRef(onHandResults);
   const onNoHandRef = useRef(onNoHand);
 
@@ -96,77 +112,113 @@ export function useWebcam({ onHandResults, onNoHand }: UseWebcamOptions): UseWeb
   const [cameraActive, setCameraActive] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const { setCameraReady, setCameraError, setUIState } = useSessionStore();
+  const setCameraReady = useSessionStore((s) => s.setCameraReady);
+  const setCameraError = useSessionStore((s) => s.setCameraError);
+  const setUIState = useSessionStore((s) => s.setUIState);
 
-  // Keep callback refs stable
-  useEffect(() => { onHandResultsRef.current = onHandResults; }, [onHandResults]);
-  useEffect(() => { onNoHandRef.current = onNoHand; }, [onNoHand]);
+  useEffect(() => {
+    onHandResultsRef.current = onHandResults;
+    onNoHandRef.current = onNoHand;
+  }, [onHandResults, onNoHand]);
 
-  /** Stop camera + hand tracking completely */
-  const stopCamera = useCallback(() => {
-    // Cancel rAF loop
+  /** Release camera, MediaPipe session and the detection loop. Does not touch React state. */
+  const releaseResources = useCallback(() => {
+    generationRef.current++; // invalidates any in-flight loop or startup
     if (rafIdRef.current) {
       cancelAnimationFrame(rafIdRef.current);
       rafIdRef.current = 0;
     }
-    // Stop media tracks
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
+    streamRef.current?.getTracks().forEach((t) => t.stop());
+    streamRef.current = null;
+    try {
+      handsRef.current?.close();
+    } catch {
+      /* ignore */
     }
-    // Close MediaPipe session
-    if (handsRef.current) {
-      try { handsRef.current.close(); } catch { /* ignore */ }
-      handsRef.current = null;
-    }
-    // Clear video src
-    if (videoRef.current) {
-      videoRef.current.srcObject = null;
-    }
+    handsRef.current = null;
+    if (videoRef.current) videoRef.current.srcObject = null;
+    modelReadyRef.current = false;
+  }, [videoRef]);
+
+  const stopCamera = useCallback(() => {
+    releaseResources();
     setCameraActive(false);
     setIsModelReady(false);
+    setIsLoading(false);
     setCameraReady(false);
     setUIState('no-camera');
-  }, [setCameraReady, setUIState]);
+  }, [releaseResources, setCameraReady, setUIState]);
+
+  const startDetectionLoop = useCallback((hands: MediaPipeHands, generation: number) => {
+    const detect = async () => {
+      if (generation !== generationRef.current) return;
+      const video = videoRef.current;
+      if (video && video.readyState >= 2 && !video.paused && !document.hidden) {
+        try {
+          await hands.send({ image: video });
+        } catch {
+          // Skip frame on error — next frame retries
+        }
+      }
+      // Re-check after the await: stopCamera() may have run while send() was pending
+      if (generation !== generationRef.current) return;
+      rafIdRef.current = requestAnimationFrame(detect);
+    };
+    rafIdRef.current = requestAnimationFrame(detect);
+  }, [videoRef]);
 
   const requestCamera = useCallback(async () => {
+    releaseResources(); // never run two sessions at once
+    const generation = generationRef.current;
+    const cancelled = () => generation !== generationRef.current;
+
     try {
       setIsLoading(true);
       setError(null);
       setIsModelReady(false);
 
-      // 1. Get camera permission
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: 'user',
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
-        },
-      });
-      streamRef.current = stream;
-
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play();
+      if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+        throw new Error('Camera access needs a secure (https or localhost) page');
       }
 
-      // 2. Lazy-load MediaPipe CDN bundle
-      await loadScript(`${MEDIAPIPE_CDN}/hands.js`);
+      // 1. Get camera permission
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
+      });
+      if (cancelled()) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      streamRef.current = stream;
 
-      // Give the script a moment to fully evaluate if needed
-      await new Promise((r) => setTimeout(r, 100));
+      // Camera unplugged / revoked → shut everything down instead of freezing silently
+      stream.getVideoTracks()[0]?.addEventListener('ended', () => {
+        if (!cancelled()) {
+          setError('Camera disconnected');
+          setCameraError('Camera disconnected');
+          stopCamera();
+        }
+      });
+
+      const video = await waitForElement(() => videoRef.current, 1000);
+      if (cancelled()) return;
+      if (!video) throw new Error('Video element is not available');
+      video.srcObject = stream;
+      await video.play();
+      if (cancelled()) return;
+
+      // 2. Lazy-load the self-hosted MediaPipe bundle
+      await loadScript(`${MEDIAPIPE_BASE}/hands.js`);
+      if (cancelled()) return;
 
       if (typeof window.Hands !== 'function') {
-        throw new Error(
-          'MediaPipe Hands could not be loaded. Check your internet connection and try again.'
-        );
+        throw new Error('MediaPipe Hands could not be loaded. Please reload the page and try again.');
       }
 
       // 3. Init MediaPipe Hands instance
       const hands = new window.Hands({
-        locateFile: (file: string) => `${MEDIAPIPE_CDN}/${file}`,
+        locateFile: (file: string) => `${MEDIAPIPE_BASE}/${file}`,
       });
-
       hands.setOptions({
         maxNumHands: MAX_NUM_HANDS,
         modelComplexity: MODEL_COMPLEXITY,
@@ -177,16 +229,14 @@ export function useWebcam({ onHandResults, onNoHand }: UseWebcamOptions): UseWeb
 
       // 4. Wire results — first callback proves WASM is ready
       hands.onResults((results) => {
-        // First result = model fully loaded
-        if (!isModelReady) {
+        if (cancelled()) return;
+        if (!modelReadyRef.current) {
+          modelReadyRef.current = true;
           setIsModelReady(true);
         }
-
-        if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
-          const landmarks = results.multiHandLandmarks[0];
-          if (landmarks) {
-            onHandResultsRef.current([...landmarks]);
-          }
+        const landmarks = results.multiHandLandmarks?.[0];
+        if (landmarks) {
+          onHandResultsRef.current([...landmarks]);
         } else {
           onNoHandRef.current();
         }
@@ -200,9 +250,10 @@ export function useWebcam({ onHandResults, onNoHand }: UseWebcamOptions): UseWeb
       setIsLoading(false);
 
       // 5. Kick off the detection loop — first send triggers WASM download
-      startDetectionLoop(hands);
-
+      startDetectionLoop(hands, generation);
     } catch (err) {
+      if (cancelled()) return;
+      releaseResources(); // turn the camera light off if we got as far as getUserMedia
       const message = err instanceof Error ? err.message : 'Camera access denied';
       setError(message);
       setCameraError(message);
@@ -210,32 +261,10 @@ export function useWebcam({ onHandResults, onNoHand }: UseWebcamOptions): UseWeb
       setIsLoading(false);
       setCameraActive(false);
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [setCameraReady, setCameraError, setUIState]);
-
-  function startDetectionLoop(hands: MediaPipeHands) {
-    const detect = async () => {
-      const video = videoRef.current;
-      if (video && video.readyState >= 2 && !video.paused) {
-        try {
-          await hands.send({ image: video });
-        } catch {
-          // Skip frame on error — next frame retries
-        }
-      }
-      rafIdRef.current = requestAnimationFrame(detect);
-    };
-    rafIdRef.current = requestAnimationFrame(detect);
-  }
+  }, [releaseResources, stopCamera, startDetectionLoop, videoRef, setCameraReady, setCameraError, setUIState]);
 
   // Cleanup on unmount
-  useEffect(() => {
-    return () => {
-      if (rafIdRef.current) cancelAnimationFrame(rafIdRef.current);
-      if (streamRef.current) streamRef.current.getTracks().forEach((t) => t.stop());
-      try { handsRef.current?.close(); } catch { /* ignore */ }
-    };
-  }, []);
+  useEffect(() => releaseResources, [releaseResources]);
 
-  return { videoRef, isLoading, isModelReady, cameraActive, error, requestCamera, stopCamera };
+  return { isLoading, isModelReady, cameraActive, error, requestCamera, stopCamera };
 }

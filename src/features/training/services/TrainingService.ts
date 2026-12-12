@@ -1,14 +1,14 @@
 /**
  * AirScribe AI — Training Service
  * §6.5: Self-Learning Pipeline
- * "When pendingFeedbackCount ≥ 50 AND cooldown ≥ 1h:
- *  1. Pull pending feedback from IndexedDB
- *  2. Fine-tune base model in preprocessing worker
- *  3. Validate against held-out set (§6.4: regression delta)
- *  4. If delta ≥ -0.01, promote to canary (10% traffic)
- *  5. After 24h canary period, promote to active or rollback"
  *
- * §8.2: Never throws — always returns a typed result
+ * Collects user corrections (always, consent permitting) and — when a `ModelTrainer` is
+ * installed — fine-tunes a candidate model, validates it on a held-out split and records it in
+ * the model registry. No trainer ships yet (browser fine-tuning needs a training-capable
+ * runtime), so `checkAndTrain` is a no-op rather than pretending to improve the model; the
+ * collection, splitting, validation and registry logic is real and tested.
+ *
+ * §8.2: Never throws — always returns a typed result.
  */
 
 import { db } from '../../../shared/db';
@@ -18,9 +18,11 @@ import {
   TRAIN_COOLDOWN_HOURS,
   REGRESSION_THRESHOLD,
   CANARY_TRAFFIC_PERCENT,
+  HOLDOUT_FRACTION,
+  MIN_HOLDOUT_SAMPLES,
   VALIDATION_SET_SIZE,
 } from '../../../constants';
-import type { Result } from '../../../types';
+import type { FeedbackEntry, Result } from '../../../types';
 import { Ok, Err } from '../../../types';
 
 export interface TrainingResult {
@@ -28,155 +30,151 @@ export interface TrainingResult {
   readonly sampleCount: number;
   readonly validationAccuracy: number;
   readonly regressionDelta: number;
-  readonly promoted: 'canary' | 'active' | 'rejected';
+  readonly promoted: 'candidate' | 'rejected';
+}
+
+/** A fine-tuned model that can classify a preprocessed tensor. */
+export interface CandidateModel {
+  readonly modelId: string;
+  predict(tensor: Float32Array): Promise<string | null>;
+}
+
+/** Pluggable fine-tuning backend (e.g. ONNX Runtime Web training). */
+export interface ModelTrainer {
+  fineTune(samples: readonly FeedbackEntry[], baseModelId: string): Promise<CandidateModel>;
 }
 
 export interface ITrainingService {
-  checkAndTrain(userId: string, currentModelId: string, baselineAccuracy: number): Promise<Result<TrainingResult | null, string>>;
+  checkAndTrain(userId: string, currentModelId: string): Promise<Result<TrainingResult | null, string>>;
   canTrain(userId: string): Promise<boolean>;
 }
 
-/**
- * TrainingService — manages self-learning pipeline
- * §6.5: On-device fine-tuning from user feedback
- */
+/** FNV-1a hash of a string mapped to [0, 1). Deterministic, so splits are reproducible. */
+export function hashToUnit(input: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0) / 0x1_0000_0000;
+}
+
+/** §6.4: a stable ~HOLDOUT_FRACTION of samples is never trained on, only validated against. */
+export function isHoldout(strokeId: string): boolean {
+  return hashToUnit(`holdout:${strokeId}`) < HOLDOUT_FRACTION;
+}
+
+/** §6.4: a stable ~CANARY_TRAFFIC_PERCENT of strokes is routed to a canary model. */
+export function routesToCanary(strokeId: string): boolean {
+  return hashToUnit(`canary:${strokeId}`) < CANARY_TRAFFIC_PERCENT;
+}
+
+async function unconsumedFeedback(userId: string): Promise<FeedbackEntry[]> {
+  return db.feedback
+    .where('userId')
+    .equals(userId)
+    .filter((f) => !f.consumed)
+    .toArray();
+}
+
 export class TrainingService implements ITrainingService {
-  /**
-   * Check if training should run, and if so run it.
-   * Returns null result if training conditions not met.
-   */
-  async checkAndTrain(
-    userId: string,
-    currentModelId: string,
-    baselineAccuracy: number
-  ): Promise<Result<TrainingResult | null, string>> {
-    try {
-      // §6.5: Check sample threshold
-      const pendingCount = await db.feedback
-        .where('userId').equals(userId)
-        .count();
+  private trainer: ModelTrainer | null = null;
 
-      if (pendingCount < TRAIN_SAMPLE_THRESHOLD) {
-        return Ok(null); // Not enough samples yet
-      }
-
-      // §6.5: Check cooldown
-      const latestModel = await db.models
-        .where('modelId').equals(currentModelId)
-        .first();
-
-      if (latestModel) {
-        const lastTrainedAt = new Date(latestModel.trainedAt).getTime();
-        const cooldownMs = TRAIN_COOLDOWN_HOURS * 60 * 60 * 1000;
-        if (Date.now() - lastTrainedAt < cooldownMs) {
-          return Ok(null); // Cooldown not expired
-        }
-      }
-
-      // Pull feedback samples
-      const samples = await db.feedback
-        .where('userId').equals(userId)
-        .toArray();
-
-      if (samples.length < TRAIN_SAMPLE_THRESHOLD) {
-        return Ok(null);
-      }
-
-      // §6.4: Run validation on held-out set
-      const validationResult = await this.validateModel(samples, baselineAccuracy);
-
-      const newModelId = `cnn-v${Date.now()}`;
-      const regressionDelta = validationResult.accuracy - baselineAccuracy;
-
-      // §6.4: Regression check — reject if accuracy drops > 1%
-      let promoted: 'canary' | 'active' | 'rejected';
-
-      if (regressionDelta < REGRESSION_THRESHOLD) {
-        // Model rejected — regression detected
-        promoted = 'rejected';
-      } else if (Math.random() < CANARY_TRAFFIC_PERCENT) {
-        // §6.4: Canary deployment — 10% traffic
-        promoted = 'canary';
-      } else {
-        promoted = 'active';
-      }
-
-      // Record the new model version
-      if (promoted !== 'rejected') {
-        await db.models.add({
-          modelId: newModelId,
-          parentModelId: currentModelId,
-          status: promoted,
-          trainedAt: new Date().toISOString(),
-          validationAccuracy: validationResult.accuracy,
-          regressionDelta,
-          artifactUrl: '', // On-device — no remote artifact
-        });
-      }
-
-      return Ok({
-        modelId: newModelId,
-        sampleCount: samples.length,
-        validationAccuracy: validationResult.accuracy,
-        regressionDelta,
-        promoted,
-      });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Training failed';
-      return Err(message);
-    }
+  /** Install (or remove) the fine-tuning backend. */
+  setTrainer(trainer: ModelTrainer | null): void {
+    this.trainer = trainer;
   }
 
-  /**
-   * Check if training can run (enough samples + cooldown)
-   */
+  /** Enough unused feedback and a trainer to use it. */
   async canTrain(userId: string): Promise<boolean> {
+    if (!this.trainer) return false;
     try {
-      const pendingCount = await db.feedback
-        .where('userId').equals(userId)
-        .count();
-      return pendingCount >= TRAIN_SAMPLE_THRESHOLD;
+      return (await unconsumedFeedback(userId)).length >= TRAIN_SAMPLE_THRESHOLD;
     } catch {
       return false;
     }
   }
 
-  /**
-   * §6.4: Validate model against held-out samples
-   * For now, uses RecognitionService to predict against labelled correction data
-   */
-  private async validateModel(
-    samples: Array<{ stroke: Float32Array; predicted: string; corrected: string }>,
-    _baselineAccuracy: number
-  ): Promise<{ accuracy: number }> {
-    // Take a random held-out subset for validation
-    const validationSize = Math.min(samples.length, VALIDATION_SET_SIZE);
-    const shuffled = [...samples].sort(() => Math.random() - 0.5);
-    const validationSet = shuffled.slice(0, validationSize);
+  /** Run a training pass if conditions are met. Returns null when nothing was done. */
+  async checkAndTrain(
+    userId: string,
+    currentModelId: string
+  ): Promise<Result<TrainingResult | null, string>> {
+    try {
+      const trainer = this.trainer;
+      if (!trainer) return Ok(null);
 
+      const samples = await unconsumedFeedback(userId);
+      if (samples.length < TRAIN_SAMPLE_THRESHOLD) return Ok(null);
+
+      // §6.5: cooldown since the most recent training run of *any* model
+      const latest = await db.models.orderBy('trainedAt').last();
+      if (latest && Date.now() - new Date(latest.trainedAt).getTime() < TRAIN_COOLDOWN_HOURS * 3_600_000) {
+        return Ok(null);
+      }
+
+      // §6.4: deterministic train / held-out split
+      const holdout = samples.filter((s) => isHoldout(s.strokeId)).slice(0, VALIDATION_SET_SIZE);
+      const train = samples.filter((s) => !isHoldout(s.strokeId));
+      if (holdout.length < MIN_HOLDOUT_SAMPLES || train.length === 0) return Ok(null);
+
+      const candidate = await trainer.fineTune(train, currentModelId);
+
+      // Baseline and candidate are measured on the SAME held-out samples
+      const baseline = await this.accuracy(holdout, async (t) => (await recognitionService.predict(t, 'char')).text);
+      const validationAccuracy = await this.accuracy(holdout, (t) => candidate.predict(t));
+      const regressionDelta = validationAccuracy - baseline;
+      const promoted = regressionDelta < REGRESSION_THRESHOLD ? 'rejected' : 'candidate';
+
+      if (promoted !== 'rejected') {
+        await db.models.add({
+          modelId: candidate.modelId,
+          parentModelId: currentModelId,
+          status: 'candidate',
+          trainedAt: new Date().toISOString(),
+          validationAccuracy,
+          regressionDelta,
+          artifactUrl: '', // on-device — no remote artifact
+        });
+      }
+
+      // The training samples are used up either way; held-out ones stay available for next time
+      const trainedIds = train.flatMap((s) => (s.id === undefined ? [] : [s.id]));
+      await db.feedback.where('id').anyOf(trainedIds).modify({ consumed: true });
+
+      return Ok({
+        modelId: candidate.modelId,
+        sampleCount: train.length,
+        validationAccuracy,
+        regressionDelta,
+        promoted,
+      });
+    } catch (err) {
+      return Err(err instanceof Error ? err.message : 'Training failed');
+    }
+  }
+
+  private async accuracy(
+    samples: readonly FeedbackEntry[],
+    predict: (tensor: Float32Array) => Promise<string | null>
+  ): Promise<number> {
     let correct = 0;
     let total = 0;
-
-    for (const sample of validationSet) {
+    for (const sample of samples) {
       try {
-        // Use corrected label as ground truth
-        const prediction = await recognitionService.predict(sample.stroke, 'char');
-        if (prediction.text === sample.corrected) {
-          correct++;
-        }
+        if ((await predict(sample.stroke)) === sample.corrected) correct++;
         total++;
       } catch {
-        // Skip failed predictions in validation
+        // a failed prediction counts as wrong
+        total++;
       }
     }
-
-    const accuracy = total > 0 ? correct / total : 0;
-    return { accuracy };
+    return total > 0 ? correct / total : 0;
   }
 
   /**
-   * Record user correction as training feedback
-   * §6.5: Feedback is stored in IndexedDB for batch training
+   * §6.5: Store a user correction as training feedback (a preprocessed tensor + the right label).
+   * Returns false if it could not be stored.
    */
   async recordFeedback(params: {
     userId: string;
@@ -186,20 +184,13 @@ export class TrainingService implements ITrainingService {
     corrected: string;
     modelId: string;
     sessionId: string;
-  }): Promise<void> {
+  }): Promise<boolean> {
     try {
-      await db.feedback.add({
-        userId: params.userId,
-        strokeId: params.strokeId,
-        stroke: params.stroke,
-        predicted: params.predicted,
-        corrected: params.corrected,
-        modelId: params.modelId,
-        sessionId: params.sessionId,
-        createdAt: new Date().toISOString(),
-      });
-    } catch {
-      // Non-critical — silently fail
+      await db.feedback.add({ ...params, createdAt: new Date().toISOString(), consumed: false });
+      return true;
+    } catch (err) {
+      console.warn('AirScribe: could not store feedback', err);
+      return false;
     }
   }
 }

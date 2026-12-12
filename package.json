@@ -4,12 +4,20 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "copy-mediapipe": "node scripts/copy-mediapipe.mjs",
+    "predev": "npm run copy-mediapipe",
     "dev": "vite",
+    "prebuild": "npm run copy-mediapipe",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
+    "typecheck": "tsc -b",
+    "test": "vitest run",
+    "test:watch": "vitest",
     "preview": "vite preview"
   },
   "dependencies": {
+    "@fontsource/inter": "^5.3.1",
+    "@fontsource/jetbrains-mono": "^5.3.1",
     "@mediapipe/hands": "^0.4.1675469240",
     "comlink": "^4.4.2",
     "dexie": "^4.4.2",
@@ -17,7 +25,7 @@
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
     "uuid": "^13.0.0",
-    "zod": "^4.3.6",
+    "zod": "^4.6.7",
     "zustand": "^5.0.12"
   },
   "devDependencies": {

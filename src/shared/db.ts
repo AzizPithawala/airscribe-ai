@@ -1,36 +1,21 @@
 /**
  * AirScribe AI — IndexedDB Database Schema (Dexie.js)
- * §4.1: "IndexedDB (Dexie.js) — Typed schema, Promise API, efficient binary storage for strokes"
- * §8.3: Data Schema Reference — all IndexedDB tables
+ * §4.1: "IndexedDB (Dexie.js) — Typed schema, Promise API, efficient binary storage"
+ * §8.3: Data Schema Reference
+ *
+ * Only tables the app actually uses are declared: `feedback` (user corrections) and `models`
+ * (model version registry). The never-used strokes/sessions/settings tables were dropped
+ * (settings live in localStorage via zustand-persist).
  */
 
 import Dexie, { type EntityTable } from 'dexie';
+import { FEEDBACK_RETENTION_DAYS } from '../constants';
+import type { FeedbackEntry } from '../types';
 
 // ─── Table Interfaces (§8.3) ────────────────────────────────────────────────
 
-/** §8.3: strokes table */
-export interface StrokeRecord {
-  strokeId: string;
-  userId: string;
-  points: Float32Array;
-  timestamps: Uint32Array;
-  complete: boolean;
-  sessionId: string;
-  createdAt: string;
-}
-
-/** §8.3: feedback table */
-export interface FeedbackRecord {
-  id?: number;
-  userId: string;
-  strokeId: string;
-  stroke: Float32Array;
-  predicted: string;
-  corrected: string;
-  modelId: string;
-  sessionId: string;
-  createdAt: string;
-}
+/** §8.3: feedback table — one row per corrected character. */
+export type FeedbackRecord = FeedbackEntry;
 
 /** §8.3: models table */
 export interface ModelRecord {
@@ -43,35 +28,11 @@ export interface ModelRecord {
   artifactUrl: string;
 }
 
-/** §8.3: sessions table */
-export interface SessionDBRecord {
-  sessionId: string;
-  userId: string;
-  startedAt: string;
-  endedAt?: string;
-  wordCount: number;
-  accuracyEstimate: number;
-}
-
-/** §8.3: settings table */
-export interface SettingsRecord {
-  userId: string;
-  handPreference: 'left' | 'right';
-  sensitivity: number;
-  language: string;
-  theme: 'light' | 'dark' | 'system';
-  consentGiven: boolean;
-  consentAt?: string;
-}
-
 // ─── Database Class ─────────────────────────────────────────────────────────
 
 class AirScribeDB extends Dexie {
-  strokes!: EntityTable<StrokeRecord, 'strokeId'>;
   feedback!: EntityTable<FeedbackRecord, 'id'>;
   models!: EntityTable<ModelRecord, 'modelId'>;
-  sessions!: EntityTable<SessionDBRecord, 'sessionId'>;
-  settings!: EntityTable<SettingsRecord, 'userId'>;
 
   constructor() {
     super('AirScribeDB');
@@ -83,6 +44,13 @@ class AirScribeDB extends Dexie {
       sessions: 'sessionId, userId, startedAt',
       settings: 'userId',
     });
+
+    // v2: drop the tables nothing ever wrote to
+    this.version(2).stores({
+      strokes: null,
+      sessions: null,
+      settings: null,
+    });
   }
 }
 
@@ -91,24 +59,12 @@ export const db = new AirScribeDB();
 
 // ─── §4.5: IndexedDB Garbage Collection ─────────────────────────────────────
 
-import { STROKE_RETENTION_DAYS, FEEDBACK_RETENTION_DAYS } from '../constants';
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
- * §4.5: "Completed strokes older than 30 days are purged automatically on app open"
- * §9.1: "Feedback strokes older than 90 days are automatically purged"
+ * §9.1: "Feedback strokes older than 90 days are automatically purged." Called on app start.
  */
-export async function purgeOldData(): Promise<void> {
-  const now = new Date();
-
-  const strokeCutoff = new Date(now.getTime() - STROKE_RETENTION_DAYS * 24 * 60 * 60 * 1000);
-  await db.strokes
-    .where('createdAt')
-    .below(strokeCutoff.toISOString())
-    .delete();
-
-  const feedbackCutoff = new Date(now.getTime() - FEEDBACK_RETENTION_DAYS * 24 * 60 * 60 * 1000);
-  await db.feedback
-    .where('createdAt')
-    .below(feedbackCutoff.toISOString())
-    .delete();
+export async function purgeOldData(now: Date = new Date()): Promise<void> {
+  const feedbackCutoff = new Date(now.getTime() - FEEDBACK_RETENTION_DAYS * DAY_MS);
+  await db.feedback.where('createdAt').below(feedbackCutoff.toISOString()).delete();
 }

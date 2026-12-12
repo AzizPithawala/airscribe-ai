@@ -8,8 +8,12 @@
  *   Shown on first launch, accessible from settings thereafter."
  */
 
-import { memo, useEffect, useState } from 'react';
-import { useCalibration } from '../hooks/useCalibration';
+import { memo, useEffect, useRef, useState } from 'react';
+import { strokeSpeed, useCalibration } from '../hooks/useCalibration';
+import { useModalEscape } from '../../../shared/hooks/useModalEscape';
+import { useDialogFocus } from '../../../shared/hooks/useDialogFocus';
+import { setStrokeSink } from '../../../shared/commands';
+import { CALIBRATION_MIN_STROKES } from '../../../constants';
 
 interface CalibrationWizardProps {
   readonly onComplete: () => void;
@@ -24,13 +28,18 @@ function CalibrationWizardInner({ onComplete, cameraReady }: CalibrationWizardPr
     progress,
     totalChars,
     calculatedSensitivity,
+    stepStrokes,
+    isTestWordReady,
     nextStep,
     prevStep,
     skipCalibration,
     applyCalibration,
+    recordCalibrationStroke,
   } = useCalibration();
 
   const [showSkipWarning, setShowSkipWarning] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useDialogFocus(dialogRef);
 
   // Auto-advance from camera step when camera is ready
   useEffect(() => {
@@ -49,21 +58,39 @@ function CalibrationWizardInner({ onComplete, cameraReady }: CalibrationWizardPr
     }
   }, [step, onComplete]);
 
-  // Escape key to close
+  // Capture the user's real strokes while the wizard is open (they are not recognised as text)
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setShowSkipWarning(true);
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
+    if (step !== 'characters' && step !== 'test-word') return;
+    setStrokeSink((stroke) => {
+      const speed = strokeSpeed(stroke);
+      if (speed !== null) recordCalibrationStroke(speed);
+    });
+    return () => setStrokeSink(null);
+  }, [step, recordCalibrationStroke]);
+
+  // Escape: close the skip warning if it is open, otherwise ask whether to skip.
+  // Writing stays enabled behind the wizard (blocksInput: false) — that is how strokes are captured.
+  useModalEscape(!showSkipWarning, () => setShowSkipWarning(true), { blocksInput: false });
+  useModalEscape(showSkipWarning, () => setShowSkipWarning(false));
 
   return (
-    <div className="calibration-wizard" role="dialog" aria-modal="true" aria-label="Calibration Wizard" id="calibration-wizard">
+    <div
+      ref={dialogRef}
+      className={`calibration-wizard ${
+        step === 'characters' || step === 'test-word' ? 'calibration-wizard--docked' : ''
+      }`}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Calibration Wizard"
+      id="calibration-wizard"
+      tabIndex={-1}
+    >
       {/* Backdrop */}
-      <div className="calibration-wizard__backdrop" />
+      <div
+        className={`calibration-wizard__backdrop ${
+          step === 'characters' || step === 'test-word' ? 'calibration-wizard__backdrop--capture' : ''
+        }`}
+      />
 
       <div className="calibration-wizard__content">
         {/* Progress bar */}
@@ -94,15 +121,12 @@ function CalibrationWizardInner({ onComplete, cameraReady }: CalibrationWizardPr
               currentChar={currentChar}
               charIndex={charIndex}
               totalChars={totalChars}
-              onNext={nextStep}
+              strokes={stepStrokes}
             />
           )}
 
           {step === 'test-word' && (
-            <TestWordStep onComplete={() => {
-              applyCalibration();
-              nextStep();
-            }} />
+            <TestWordStep strokes={stepStrokes} ready={isTestWordReady} onComplete={applyCalibration} />
           )}
 
           {step === 'complete' && (
@@ -139,6 +163,7 @@ function CalibrationWizardInner({ onComplete, cameraReady }: CalibrationWizardPr
             <button
               className="btn btn--primary"
               onClick={nextStep}
+              disabled={stepStrokes === 0}
               id="calibration-next-btn"
             >
               {charIndex < totalChars - 1 ? 'Next Character →' : 'Test a Word →'}
@@ -215,11 +240,11 @@ function CameraStep({ cameraReady }: { cameraReady: boolean }) {
   );
 }
 
-function CharacterStep({ currentChar, charIndex, totalChars, onNext }: {
+function CharacterStep({ currentChar, charIndex, totalChars, strokes }: {
   currentChar: string;
   charIndex: number;
   totalChars: number;
-  onNext: () => void;
+  strokes: number;
 }) {
   return (
     <div className="calibration-wizard__step-content">
@@ -236,26 +261,23 @@ function CharacterStep({ currentChar, charIndex, totalChars, onNext }: {
         Draw the character as you normally would. This helps calibrate the system to your writing style.
       </p>
 
-      {/* Simulated stroke capture area */}
-      <div
-        className="calibration-wizard__draw-area"
-        onClick={onNext}
-        role="button"
-        aria-label={`Draw character ${currentChar}, then click to continue`}
-        tabIndex={0}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') onNext();
-        }}
-      >
-        <p style={{ font: 'var(--text-caption)', opacity: 0.6 }}>
-          Draw "{currentChar}" here, then click Next
+      {/* Live capture status — strokes come from the real hand tracker */}
+      <div className="calibration-wizard__draw-area" role="status" aria-live="polite">
+        <p style={{ font: 'var(--text-caption)', opacity: 0.8 }}>
+          {strokes === 0
+            ? `Waiting for your stroke… write "${currentChar}" in the air`
+            : `✓ ${strokes} ${strokes === 1 ? 'stroke' : 'strokes'} captured — continue when ready`}
         </p>
       </div>
     </div>
   );
 }
 
-function TestWordStep({ onComplete }: { onComplete: () => void }) {
+function TestWordStep({ strokes, ready, onComplete }: {
+  strokes: number;
+  ready: boolean;
+  onComplete: () => void;
+}) {
   return (
     <div className="calibration-wizard__step-content">
       <h2 className="calibration-wizard__title">Write a Test Word</h2>
@@ -267,20 +289,23 @@ function TestWordStep({ onComplete }: { onComplete: () => void }) {
         <span>Hello</span>
       </div>
 
-      <div
-        className="calibration-wizard__draw-area calibration-wizard__draw-area--large"
-        onClick={onComplete}
-        role="button"
-        aria-label="Draw 'Hello' in the air, then click to complete"
-        tabIndex={0}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') onComplete();
-        }}
-      >
-        <p style={{ font: 'var(--text-body)', opacity: 0.6 }}>
-          Draw "Hello" here, then click to complete calibration
+      <div className="calibration-wizard__draw-area calibration-wizard__draw-area--large" role="status" aria-live="polite">
+        <p style={{ font: 'var(--text-body)', opacity: 0.8 }}>
+          {ready
+            ? `✓ ${strokes} strokes captured`
+            : `${strokes} of ${CALIBRATION_MIN_STROKES} strokes captured`}
         </p>
       </div>
+
+      <button
+        className="btn btn--primary"
+        onClick={onComplete}
+        disabled={!ready}
+        id="calibration-finish-btn"
+        style={{ marginTop: 'var(--space-4)' }}
+      >
+        Finish calibration
+      </button>
     </div>
   );
 }

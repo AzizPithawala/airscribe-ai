@@ -17,7 +17,7 @@ function ModelStatusBadgeInner() {
     return (
       <div className="model-status model-status--error" id="model-status-badge" title={modelError}>
         <span className="model-status__dot" />
-        Demo
+        {modelReady ? 'Demo' : 'Model error'}
       </div>
     );
   }
